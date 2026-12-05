@@ -2,6 +2,10 @@
 
 Real-time pub/sub substrate for [Grav CMS](https://getgrav.org) 1.7 and 2.0.
 
+## Fork notes
+
+- Carries commit `375f1e9`: enforces effective per-page ACLs on room `pull`, `presence`, `init`, and `push`, matching `grav-plugin-api`'s `PageAcl` (`AbstractApiController::authorizePageAction()`), covered by `PageRoomAuthorizationTest`.
+
 Sync started life as the server side of multi-user editing in admin-next: it stored [Yjs](https://yjs.dev) CRDT updates and presence state for any page, then squashed them back into the canonical Markdown file when collaborators left. It now generalizes that model into a pluggable pub/sub substrate that any Grav plugin can consume. Sync hosts three message types (CRDT, broadcast, awareness), routes them through a transport registry (built-in HTTP polling, optional Sync Hub or Mercure SSE, optional Ably, plus anything a third-party plugin registers), and exposes a single facade at `$grav['sync']` so consumers never bind to a specific transport.
 
 The original CRDT path that editor-pro relies on is unchanged. All existing endpoints, events, and on-disk layouts remain compatible.
