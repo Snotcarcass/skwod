@@ -6,6 +6,7 @@ namespace Grav\Plugin\Sync\Http;
 
 use Grav\Common\Config\Config;
 use Grav\Common\Grav;
+use Grav\Common\Page\Interfaces\PageInterface;
 use Grav\Common\User\Interfaces\UserInterface;
 use Grav\Common\Utils;
 use Grav\Plugin\Sync\Http\Exceptions\ForbiddenException;
@@ -120,6 +121,108 @@ abstract class AbstractSyncController
         if (!$this->resolvePermission($user, $permission)) {
             throw new ForbiddenException("Missing required permission: {$permission}");
         }
+    }
+
+    /**
+     * Authorize an action against a page's effective authority, mirroring
+     * AbstractApiController::authorizePageAction() when the api plugin (1.0.16+)
+     * provides PageAcl: an explicit page deny wins over account permissions,
+     * and a page grant stands in for `api.pages.*` but never for `api.access`,
+     * API-key scopes or the demo write-lock. Without PageAcl (legacy Grav 1.7
+     * or older api), falls back to the account-wide permission check.
+     */
+    protected function authorizePageAction(
+        ServerRequestInterface $request,
+        PageInterface $page,
+        string $action,
+        string $permission,
+    ): void {
+        if (!\class_exists(\Grav\Plugin\Api\PageAcl::class, true) || !isset($this->grav['permissions'])) {
+            $this->requirePermission($request, $permission);
+            return;
+        }
+
+        $user = $this->getUser($request);
+        $resolver = new \Grav\Plugin\Api\PermissionResolver($this->grav['permissions']);
+        $isSuper = $resolver->resolveExact($user, 'api.super') === true;
+
+        if (!$this->scopeAllows($request, $permission)) {
+            throw new ForbiddenException("API key is not authorized for: {$permission}");
+        }
+        if ((bool) $user->get('access.api.demo') && $this->demoBlocks($request, $permission)) {
+            if (\class_exists(\Grav\Plugin\Api\Exceptions\DemoModeException::class, true)) {
+                throw new \Grav\Plugin\Api\Exceptions\DemoModeException();
+            }
+            throw new ForbiddenException('This is a read-only demo. Changes are disabled.');
+        }
+        if (!$isSuper && !$resolver->resolve($user, 'api.access')) {
+            throw new ForbiddenException('API access is not enabled for this user.');
+        }
+
+        // Only a super credential whose key scopes also carry admin.super
+        // overrides an explicit page deny (GHSA-jqgq-v53x-x99g parity).
+        if ($isSuper && $this->scopeAllows($request, 'admin.super')) {
+            return;
+        }
+
+        $verdict = (new \Grav\Plugin\Api\PageAcl())->authorize($page, $user, $action);
+        if ($verdict === false) {
+            throw new ForbiddenException("Page permissions deny '{$action}' on this page.");
+        }
+        if ($isSuper || $verdict === true) {
+            return;
+        }
+        if (!$resolver->resolve($user, $permission)) {
+            throw new ForbiddenException("Missing required permission: {$permission}");
+        }
+    }
+
+    /**
+     * Non-empty `api_key_scopes` cap a key to the listed permissions (or a
+     * parent dot-path, or `*`), even when the owning account is super.
+     */
+    private function scopeAllows(ServerRequestInterface $request, string $permission): bool
+    {
+        $scopes = $request->getAttribute('api_key_scopes');
+        if (!is_array($scopes) || $scopes === []) {
+            return true;
+        }
+        foreach ($scopes as $scope) {
+            if (is_string($scope) && $scope !== ''
+                && ($scope === '*' || $scope === $permission || str_starts_with($permission, $scope . '.'))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Same demo write-lock decision as AbstractApiController::demoWriteBlocked().
+     */
+    private function demoBlocks(ServerRequestInterface $request, string $permission): bool
+    {
+        if (!\class_exists(\Grav\Plugin\Api\Demo\DemoPolicy::class, true)
+            || str_ends_with($permission, '.read')
+            || !\Grav\Plugin\Api\Demo\DemoPolicy::isMutating($request->getMethod())) {
+            return false;
+        }
+
+        $grant = $request->getAttribute('api_demo_grant');
+        if ($grant === 'allow_routes' && !\Grav\Plugin\Api\Demo\DemoPolicy::isCorePermission($permission)) {
+            return false;
+        }
+        if (is_string($grant)) {
+            $family = static function (string $p): string {
+                $dot = strrpos($p, '.');
+                return $dot === false ? $p : substr($p, 0, $dot);
+            };
+            if ($family($grant) === $family($permission)) {
+                return false;
+            }
+        }
+
+        $writable = \Grav\Plugin\Api\Demo\DemoPolicy::expand((array) $this->config->get('plugins.api.demo.writable', []));
+        return !in_array($permission, $writable, true);
     }
 
     /**
