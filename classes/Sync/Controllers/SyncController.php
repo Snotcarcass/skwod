@@ -30,9 +30,12 @@ use Psr\Http\Message\ServerRequestInterface;
  * carried as base64 inside the JSON envelope.
  *
  * Authentication and permissions inherit from AbstractSyncController:
- *   - api.pages.read    - pull + presence (collab is just a different
- *                         read transport for the same content)
- *   - api.pages.write   - push + presence heartbeat with writes
+ *   - read   (api.pages.read)  - pull + presence
+ *   - update (api.pages.write) - push + init
+ * When the api plugin (1.0.16+) is loaded, all four resolve the page in the
+ * requested language and enforce its effective authority (frontmatter rules
+ * and inherited denies/grants, falling back to the account capability), so a
+ * room cannot be read or written where /pages/{route} would refuse it.
  *
  * Round 3 adds the channel-scoped endpoints below for the broadcast
  * pub/sub model. Page-scoped CRDT endpoints are unchanged on the wire.
@@ -108,10 +111,8 @@ class SyncController extends AbstractSyncController
 
     public function pull(ServerRequestInterface $request): ResponseInterface
     {
-        $this->requirePermission($request, 'api.pages.read');
-
         $body = $this->getRequestBody($request);
-        $room = $this->resolveRoom($request, $body);
+        $room = $this->resolveRoom($request, $body, 'read', 'api.pages.read');
         $this->ensureCrdtChannel($room);
         $since = max(0, (int)($body['since'] ?? 0));
 
@@ -137,10 +138,8 @@ class SyncController extends AbstractSyncController
 
     public function push(ServerRequestInterface $request): ResponseInterface
     {
-        $this->requirePermission($request, 'api.pages.write');
-
         $body = $this->getRequestBody($request);
-        $room = $this->resolveRoom($request, $body);
+        $room = $this->resolveRoom($request, $body, 'update', 'api.pages.write');
         $this->ensureCrdtChannel($room);
         $this->requireFields($body, ['update']);
 
@@ -185,10 +184,8 @@ class SyncController extends AbstractSyncController
      */
     public function init(ServerRequestInterface $request): ResponseInterface
     {
-        $this->requirePermission($request, 'api.pages.write');
-
         $body = $this->getRequestBody($request);
-        $room = $this->resolveRoom($request, $body);
+        $room = $this->resolveRoom($request, $body, 'update', 'api.pages.write');
         $this->ensureCrdtChannel($room);
         $this->requireFields($body, ['seed']);
 
@@ -235,10 +232,8 @@ class SyncController extends AbstractSyncController
 
     public function presence(ServerRequestInterface $request): ResponseInterface
     {
-        $this->requirePermission($request, 'api.pages.read');
-
         $body = $this->getRequestBody($request);
-        $room = $this->resolveRoom($request, $body);
+        $room = $this->resolveRoom($request, $body, 'read', 'api.pages.read');
         $presence = $this->presenceStore();
 
         $clientId = isset($body['clientId']) ? (string)$body['clientId'] : null;
@@ -388,30 +383,94 @@ class SyncController extends AbstractSyncController
      * actually exists under the given route; rejects unknown pages with
      * 404 to avoid creating storage for bogus routes.
      */
-    private function resolveRoom(ServerRequestInterface $request, array $body): SyncRoom
-    {
+    private function resolveRoom(
+        ServerRequestInterface $request,
+        array $body,
+        string $action,
+        string $permission,
+    ): SyncRoom {
+        // Authenticate before any lookup so guests cannot probe route existence.
+        $this->getUser($request);
+
         $route = $this->getRouteParam($request, 'route');
         if (!$route) {
             throw new ValidationException('Route required.');
         }
         $route = '/' . ltrim((string)$route, '/');
 
-        $this->enablePages();
-        $page = $this->resolvePage($route);
-        if (!$page) {
-            throw new NotFoundException("Page not found at route: {$route}");
+        $rawLang = $body['lang'] ?? $request->getQueryParams()['lang'] ?? null;
+        if ($rawLang !== null && !is_string($rawLang)) {
+            throw new ValidationException('Language code must be a non-empty string.');
+        }
+        $lang = ($rawLang !== null && $rawLang !== '') ? $rawLang : null;
+
+        /** @var \Grav\Common\Language\Language $language */
+        $language = $this->grav['language'];
+        $previousLang = $language->getActive() ?? false;
+        $switchLang = $lang !== null && $language->enabled();
+        if ($switchLang) {
+            if (!$language->validate($lang)) {
+                $supported = implode(', ', $language->getLanguages());
+                throw new ValidationException("Invalid language code '{$lang}'. Supported languages: {$supported}");
+            }
+            // Match PagesController::switchLanguage(): Grav memoizes fallback
+            // page extensions without the language in the key, and the pages
+            // index binds to whichever language was active when first built.
+            $changed = $language->getActive() !== $lang;
+            $language->setActive($lang);
+            if (method_exists($language, 'resetFallbackPageExtensions')) {
+                $language->resetFallbackPageExtensions();
+            }
+            if ($changed) {
+                $this->enablePages(true);
+            }
         }
 
-        $lang = isset($body['lang']) ? (string)$body['lang'] : null;
-        $template = $page->template() ?: 'default';
+        try {
+            $this->enablePages();
+            $page = $this->resolvePage($route);
+            if (!$page) {
+                $this->requirePermission($request, $permission);
+                throw new NotFoundException("Page not found at route: {$route}");
+            }
 
-        return $this->rooms()->roomFor($route, $lang ?: null, $template);
+            if ($switchLang && $action !== 'read') {
+                // Same guard as PATCH /pages/{route}?lang=X: never authorize or
+                // seed a translation write against a fallback language's file.
+                $pageLang = $page->language() ?: null;
+                $defaultLang = $language->getDefault() ?: 'en';
+                $file = $page->filePath();
+                if (!$pageLang && $lang === $defaultLang && $file && is_file($file)) {
+                    $pageLang = $defaultLang;
+                }
+                if ($pageLang !== $lang) {
+                    throw new ValidationException("No '{$lang}' translation exists for this page.");
+                }
+            }
+
+            $this->authorizePageAction($request, $page, $action, $permission);
+            $template = $page->template() ?: 'default';
+        } finally {
+            if ($switchLang) {
+                if ($previousLang !== false) {
+                    $language->setActive($previousLang);
+                }
+                if (method_exists($language, 'resetFallbackPageExtensions')) {
+                    $language->resetFallbackPageExtensions();
+                }
+            }
+        }
+
+        return $this->rooms()->roomFor($route, $lang, $template);
     }
 
-    private function enablePages(): void
+    private function enablePages(bool $forceReinit = false): void
     {
         /** @var \Grav\Common\Page\Pages $pages */
         $pages = $this->grav['pages'];
+        if ($forceReinit && method_exists($pages, 'reset')) {
+            $pages->reset();
+        }
         $pages->enablePages();
     }
 
